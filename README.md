@@ -31,11 +31,11 @@ Table earth scene, scene id 5
 
 | Benchmark Scene       | Primitives | SPP | Resolution | Host BVH Build | GPU Render Time | Throughput | Primary Bottleneck Tested               |
 | --------------------- | ---------- | --- | ---------- | -------------- | --------------- | ---------- | --------------------------------------- |
-| Spheres Stress (BVH)  | 1,000      | 256 | 1600x900   | 0.4 ms         | 3.84 s          | 96.06 MRPS | Spatial Traversal Efficiency            |
+| Spheres Stress (BVH)  | 1,000      | 256 | 1600x900   | 0.7 ms         | 0.95 s          | 387.2 MRPS | Spatial Traversal Efficiency            |
 | Spheres (Brute Force) | 1,000      | 256 | 1600x900   | N/A            | 81.50 s         | 4.53 MRPS  | Linear Search Scaling                   |
-| Cornell Box (Diffuse) | 32         | 512 | 600x600    | 0.01 ms        | 3.48 s          | 52.97 MRPS | Pure Shading / Low Divergence           |
-| Cornell Box (Glass)   | 32         | 512 | 600x600    | 0.01 ms        | 3.63 s          | 50.7 MRPS  | Warp Divergence / Refraction            |
-| Table Earth Room      | 18         | 500 | 1200x675   | 0.02 ms        | 11.25 s         | 36.01 MRPS | Texture Cache / Transforms              |
+| Cornell Box (Diffuse) | 32         | 512 | 600x600    | 0.02 ms        | 0.71 s          | 258.1 MRPS | Pure Shading / Low Divergence           |
+| Cornell Box (Glass)   | 32         | 512 | 600x600    | 0.02 ms        | 0.82 s          | 223.4 MRPS | Warp Divergence / Refraction            |
+| Table Earth Room      | 18         | 500 | 1200x675   | 0.08 ms        | 2.163 s         | 187.3 MRPS | Texture Cache / Transforms              |
 
 ### Architecture Overview
 
