@@ -44,6 +44,21 @@ void check_cuda(
 
 
 // ----------------------------------------------------------------------------
+// CAPACITY LIMITS
+// Declared before the scene functions so they can guard against overflow.
+// ----------------------------------------------------------------------------
+constexpr int MAX_OBJECTS = 2000;
+constexpr int MAX_MATERIALS = 2000;
+constexpr int MAX_TEXTURES = 2000;
+constexpr int MAX_PROTOTYPES = 256;
+constexpr int MAX_LIGHTS = 200;
+constexpr size_t DEVICE_HEAP_BYTES = 64ull * 1024ull * 1024ull;
+constexpr int SAMPLES_PER_PASS = 8;
+
+constexpr int NUM_SCENES = 9;
+
+
+// ----------------------------------------------------------------------------
 // GENERIC IMAGE METADATA CONTAINER
 // Transferred from host to device so kernels have image dimensions & pointers
 // ----------------------------------------------------------------------------
@@ -1067,13 +1082,775 @@ __device__ void create_cornell_glass_kernel(
     *d_light_count = light_idx;
 }
 
-constexpr int MAX_OBJECTS = 2000;
-constexpr int MAX_MATERIALS = 2000;
-constexpr int MAX_TEXTURES = 2000;
-constexpr int MAX_PROTOTYPES = 256;
-constexpr int MAX_LIGHTS = 200;
-constexpr size_t DEVICE_HEAP_BYTES = 64ull * 1024ull * 1024ull;
-constexpr int SAMPLES_PER_PASS = 8;
+
+// ----------------------------------------------------------------------------
+// SCENE 8: "TEMPLE OF GLASS" SHOWCASE
+//
+// A golden-hour temple courtyard built to show off everything the renderer
+// supports in one frame:
+//   - stepped stone podium with a polished, mirror-like top surface
+//   - U-shaped marble colonnade (25 columns, built from 3 prototypes via
+//     transform instancing: plinth, shaft, capital) with architrave + cornice
+//   - centrepiece: octagonal pedestal (two cuboids, one rotated 45 degrees)
+//     holding a large glass sphere with a glowing core
+//   - double helix of 128 spheres (rainbow diffuse strand + gold/glass strand)
+//   - four corner statues: levitating rotated glass crystals and mirror orbs
+//   - coloured glowing lanterns between the columns
+//   - three giant feature spheres and ~1,000 scattered spheres on a
+//     checkered plain that follows the curvature of the ground sphere
+//   - warm area "sun" (sampled light) against a cool sky background
+// ----------------------------------------------------------------------------
+__device__ inline colour hue_to_rgb(float h) {
+    // h in [0, 1) -> fully saturated RGB
+    float r = fabsf(h * 6.0f - 3.0f) - 1.0f;
+    float g = 2.0f - fabsf(h * 6.0f - 2.0f);
+    float b = 2.0f - fabsf(h * 6.0f - 4.0f);
+    r = fminf(fmaxf(r, 0.0f), 1.0f);
+    g = fminf(fmaxf(g, 0.0f), 1.0f);
+    b = fminf(fmaxf(b, 0.0f), 1.0f);
+    return colour(r, g, b);
+}
+
+// Height of the surface of the ground sphere (centre (0,-1000,0), r = 1000)
+__device__ inline float ground_height(float x, float z) {
+    return -1000.0f + sqrtf(1000.0f * 1000.0f - x * x - z * z);
+}
+
+__device__ void create_temple_showcase(
+    hittable** d_raw_list,
+    gpu_material** d_materials,
+    texture** d_textures,
+    hittable** d_prototypes,
+    hittable** d_lights,
+    aabb* d_boxes,
+    int* d_obj_count,
+    int* d_proto_count,
+    int* light_count,
+    const ImageMetadata* d_scene_images
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+
+    unsigned int seed = 2026u;
+
+    int mat_idx = 0;
+    int tex_idx = 0;
+    int proto_idx = 0;
+    int obj_idx = 0;
+    int light_idx = 0;
+
+    // Small helpers that respect the capacity limits
+    auto add_tex = [&](texture* t) -> texture* {
+        if (tex_idx < MAX_TEXTURES) { d_textures[tex_idx++] = t; }
+        return t;
+    };
+    auto add_mat = [&](gpu_material* m) -> gpu_material* {
+        if (mat_idx < MAX_MATERIALS) { d_materials[mat_idx++] = m; }
+        return m;
+    };
+    auto add_obj = [&](hittable* h) {
+        if (obj_idx < MAX_OBJECTS) { d_raw_list[obj_idx++] = h; }
+        else { delete h; }
+    };
+    auto add_proto = [&](hittable* h) -> hittable* {
+        d_prototypes[proto_idx++] = h;
+        return h;
+    };
+    auto add_instance = [&](hittable* proto, const vec3& offset, float yaw_deg) {
+        add_obj(new transform(proto, offset, 0.0f, degrees_to_radians(yaw_deg), 0.0f));
+    };
+
+
+    // --------------------------------------------------------------------
+    // Textures & core materials
+    // --------------------------------------------------------------------
+    texture* sand_light = add_tex(new solid_colour(colour(0.80f, 0.72f, 0.58f)));
+    texture* sand_dark  = add_tex(new solid_colour(colour(0.52f, 0.46f, 0.38f)));
+    texture* checker    = add_tex(new checker_texture(2.5f, sand_light, sand_dark));
+    texture* stone_tex  = add_tex(new solid_colour(colour(0.78f, 0.74f, 0.66f)));
+    texture* marble_tex = add_tex(new solid_colour(colour(0.92f, 0.90f, 0.86f)));
+    texture* basalt_tex = add_tex(new solid_colour(colour(0.16f, 0.15f, 0.15f)));
+    texture* red_tex    = add_tex(new solid_colour(colour(0.55f, 0.08f, 0.06f)));
+
+    gpu_material* ground_mat = add_mat(new gpu_material(LambertianData{checker}));
+    gpu_material* stone      = add_mat(new gpu_material(LambertianData{stone_tex}));
+    gpu_material* marble     = add_mat(new gpu_material(LambertianData{marble_tex}));
+    gpu_material* basalt     = add_mat(new gpu_material(LambertianData{basalt_tex}));
+    gpu_material* polished   = add_mat(new gpu_material(MetalData{colour(0.42f, 0.44f, 0.48f), 0.04f}));
+    gpu_material* glass      = add_mat(new gpu_material(DielectricData{1.5f}));
+    gpu_material* mirror     = add_mat(new gpu_material(MetalData{colour(0.95f, 0.95f, 0.95f), 0.0f}));
+    gpu_material* gold       = add_mat(new gpu_material(MetalData{colour(0.95f, 0.74f, 0.32f), 0.08f}));
+    gpu_material* copper     = add_mat(new gpu_material(MetalData{colour(0.85f, 0.45f, 0.30f), 0.15f}));
+    gpu_material* crimson    = add_mat(new gpu_material(LambertianData{red_tex}));
+    gpu_material* core_glow  = add_mat(new gpu_material(DiffuseLightData{colour(7.0f, 3.6f, 1.2f)}));
+    gpu_material* sun_mat    = add_mat(new gpu_material(DiffuseLightData{colour(34.0f, 28.0f, 20.0f)}));
+
+    gpu_material* lantern_mats[3] = {
+        add_mat(new gpu_material(DiffuseLightData{colour(0.6f, 3.2f, 3.0f)})), // teal
+        add_mat(new gpu_material(DiffuseLightData{colour(3.2f, 0.8f, 2.6f)})), // magenta
+        add_mat(new gpu_material(DiffuseLightData{colour(3.6f, 2.2f, 0.6f)}))  // amber
+    };
+
+
+    // --------------------------------------------------------------------
+    // 1. Ground plain and sun
+    // --------------------------------------------------------------------
+    add_obj(new sphere(point3(0.0f, -1000.0f, 0.0f), 1000.0f, ground_mat));
+
+    // Large warm area light high up behind-left of the temple. Normal faces
+    // down (u x v = -y). Registered as a light for next-event estimation.
+    quad* sun = new quad(
+        point3(-45.0f, 80.0f, -60.0f),
+        vec3(25.0f, 0.0f, 0.0f),
+        vec3(0.0f, 0.0f, 25.0f),
+        sun_mat
+    );
+    add_obj(sun);
+    d_lights[light_idx++] = sun;
+
+
+    // --------------------------------------------------------------------
+    // 2. Stepped podium (top surface at y = FLOOR)
+    // The bottom step extends below y = 0 so its edges stay buried in the
+    // curved ground.
+    // --------------------------------------------------------------------
+    const float FLOOR = 0.9f;
+    add_obj(new cuboid(point3(0.0f, 0.00f, 0.0f), 34.0f, 0.6f, 34.0f, stone));
+    add_obj(new cuboid(point3(0.0f, 0.45f, 0.0f), 31.0f, 0.3f, 31.0f, stone));
+    add_obj(new cuboid(point3(0.0f, 0.75f, 0.0f), 28.0f, 0.3f, 28.0f, polished));
+
+
+    // --------------------------------------------------------------------
+    // 3. U-shaped colonnade (open towards the camera at +Z)
+    // --------------------------------------------------------------------
+    const float H       = 12.0f;  // half-size of the colonnade square
+    const float SPACING = 3.0f;
+    const float SHAFT_H = 7.0f;
+
+    hittable* plinth_proto  = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 1.30f, 0.30f, 1.30f, stone));
+    hittable* shaft_proto   = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 0.80f, SHAFT_H, 0.80f, marble));
+    hittable* capital_proto = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 1.40f, 0.35f, 1.40f, marble));
+
+    const float plinth_y  = FLOOR + 0.15f;
+    const float shaft_y   = FLOOR + 0.30f + 0.5f * SHAFT_H;
+    const float capital_y = FLOOR + 0.30f + SHAFT_H + 0.175f;
+    const float capital_top = capital_y + 0.175f;
+
+    auto add_column = [&](float x, float z) {
+        add_instance(plinth_proto,  vec3(x, plinth_y,  z), 0.0f);
+        add_instance(shaft_proto,   vec3(x, shaft_y,   z), 0.0f);
+        add_instance(capital_proto, vec3(x, capital_y, z), 0.0f);
+    };
+
+    // Back row (z = -H), including both corners
+    for (int k = 0; k <= 8; ++k) {
+        add_column(-H + SPACING * k, -H);
+    }
+    // Side rows (x = +/-H), corners already placed
+    for (int k = 1; k <= 8; ++k) {
+        const float z = -H + SPACING * k;
+        add_column(-H, z);
+        add_column( H, z);
+    }
+
+    // Architrave beams and cornice on top of the capitals
+    const float beam_h = 0.70f;
+    const float beam_y = capital_top + 0.5f * beam_h;
+    const float cornice_h = 0.30f;
+    const float cornice_y = capital_top + beam_h + 0.5f * cornice_h;
+    const float span = 2.0f * H;
+
+    add_obj(new cuboid(point3(0.0f, beam_y, -H), span + 1.4f, beam_h, 1.4f, marble));
+    add_obj(new cuboid(point3(-H, beam_y, 0.0f), 1.4f, beam_h, span + 1.4f, marble));
+    add_obj(new cuboid(point3( H, beam_y, 0.0f), 1.4f, beam_h, span + 1.4f, marble));
+
+    add_obj(new cuboid(point3(0.0f, cornice_y, -H), span + 1.8f, cornice_h, 1.8f, stone));
+    add_obj(new cuboid(point3(-H, cornice_y, 0.0f), 1.8f, cornice_h, span + 1.8f, stone));
+    add_obj(new cuboid(point3( H, cornice_y, 0.0f), 1.8f, cornice_h, span + 1.8f, stone));
+
+    // Glowing lanterns between the column bases
+    int lantern = 0;
+    for (int k = 0; k < 8; ++k) {
+        const float t = -H + SPACING * (k + 0.5f);
+        add_obj(new sphere(point3(t, FLOOR + 0.35f, -H), 0.22f, lantern_mats[lantern++ % 3]));
+        add_obj(new sphere(point3(-H, FLOOR + 0.35f, t), 0.22f, lantern_mats[lantern++ % 3]));
+        add_obj(new sphere(point3( H, FLOOR + 0.35f, t), 0.22f, lantern_mats[lantern++ % 3]));
+    }
+
+
+    // --------------------------------------------------------------------
+    // 4. Centrepiece: octagonal pedestal + glass sphere with glowing core
+    // --------------------------------------------------------------------
+    hittable* ped_low_proto  = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 3.2f, 1.0f, 3.2f, basalt));
+    hittable* ped_high_proto = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 2.2f, 0.8f, 2.2f, marble));
+
+    add_instance(ped_low_proto,  vec3(0.0f, FLOOR + 0.5f, 0.0f), 0.0f);
+    add_instance(ped_low_proto,  vec3(0.0f, FLOOR + 0.5f, 0.0f), 45.0f);
+    add_instance(ped_high_proto, vec3(0.0f, FLOOR + 1.4f, 0.0f), 0.0f);
+    add_instance(ped_high_proto, vec3(0.0f, FLOOR + 1.4f, 0.0f), 45.0f);
+
+    const float ped_top = FLOOR + 1.8f;
+    const float orb_r = 2.0f;
+    const point3 orb_center(0.0f, ped_top + orb_r, 0.0f);
+
+    add_obj(new sphere(orb_center, orb_r, glass));
+    add_obj(new sphere(orb_center, 0.7f, core_glow));
+
+
+    // --------------------------------------------------------------------
+    // 5. Double helix around the centrepiece
+    // Strand A: rainbow diffuse. Strand B: alternating gold / glass.
+    // --------------------------------------------------------------------
+    const int   HELIX_N      = 64;
+    const float HELIX_R      = 3.4f;
+    const float HELIX_TURNS  = 2.5f;
+    const float HELIX_Y0     = FLOOR + 0.6f;
+    const float HELIX_Y1     = 8.0f;
+    const float HELIX_BALL_R = 0.24f;
+    const float TWO_PI       = 6.28318530718f;
+
+    for (int i = 0; i < HELIX_N; ++i) {
+        const float t = static_cast<float>(i) / static_cast<float>(HELIX_N - 1);
+        const float y = HELIX_Y0 + t * (HELIX_Y1 - HELIX_Y0);
+        const float angle = t * HELIX_TURNS * TWO_PI;
+
+        // Strand A
+        const colour albedo = colour(0.12f, 0.12f, 0.12f) + hue_to_rgb(t) * 0.78f;
+        texture* hue_tex = add_tex(new solid_colour(albedo));
+        gpu_material* hue_mat = add_mat(new gpu_material(LambertianData{hue_tex}));
+        add_obj(new sphere(
+            point3(HELIX_R * cosf(angle), y, HELIX_R * sinf(angle)),
+            HELIX_BALL_R, hue_mat));
+
+        // Strand B (opposite side of the helix)
+        const float angle_b = angle + 0.5f * TWO_PI;
+        add_obj(new sphere(
+            point3(HELIX_R * cosf(angle_b), y, HELIX_R * sinf(angle_b)),
+            HELIX_BALL_R, (i % 2 == 0) ? gold : glass));
+    }
+
+
+    // --------------------------------------------------------------------
+    // 6. Corner statues
+    // Front pair: levitating rotated glass crystals. Back pair: mirror orbs.
+    // --------------------------------------------------------------------
+    hittable* statue_base_proto = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 1.2f, 1.8f, 1.2f, basalt));
+    hittable* crystal_proto     = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 1.1f, 1.1f, 1.1f, glass));
+
+    const float STATUE_OFFSET = 6.5f;
+    const float statue_top = FLOOR + 1.8f;
+
+    for (int sx = -1; sx <= 1; sx += 2) {
+        for (int sz = -1; sz <= 1; sz += 2) {
+            const float x = STATUE_OFFSET * sx;
+            const float z = STATUE_OFFSET * sz;
+
+            add_instance(statue_base_proto, vec3(x, FLOOR + 0.9f, z), 45.0f);
+
+            if (sz > 0) {
+                // Tilted cube floating above its plinth
+                add_obj(new transform(
+                    crystal_proto,
+                    vec3(x, statue_top + 1.2f, z),
+                    degrees_to_radians(35.26f),
+                    degrees_to_radians(45.0f + 20.0f * sx),
+                    degrees_to_radians(15.0f)
+                ));
+            } else {
+                add_obj(new sphere(point3(x, statue_top + 0.9f, z), 0.9f, mirror));
+            }
+        }
+    }
+
+
+    // --------------------------------------------------------------------
+    // 7. Giant feature spheres outside the temple
+    // --------------------------------------------------------------------
+    const int NUM_BIG = 3;
+    const float big_x[NUM_BIG] = { -24.0f,  24.0f, -14.0f };
+    const float big_z[NUM_BIG] = {   2.0f,  -6.0f, -34.0f };
+    const float big_r[NUM_BIG] = {   3.0f,   3.2f,   4.5f };
+    gpu_material* big_mat[NUM_BIG] = { copper, glass, crimson };
+
+    for (int i = 0; i < NUM_BIG; ++i) {
+        const float gy = ground_height(big_x[i], big_z[i]);
+        add_obj(new sphere(point3(big_x[i], gy + big_r[i], big_z[i]), big_r[i], big_mat[i]));
+    }
+
+
+    // --------------------------------------------------------------------
+    // 8. Scattered spheres on the plain (shared material palette)
+    // --------------------------------------------------------------------
+    const int PALETTE_N = 16;
+    gpu_material* palette[PALETTE_N];
+    for (int i = 0; i < PALETTE_N; ++i) {
+        if (i < 9) {
+            const colour c = colour(0.1f, 0.1f, 0.1f) + hue_to_rgb(rand_float(&seed)) * 0.75f;
+            texture* t = add_tex(new solid_colour(c));
+            palette[i] = add_mat(new gpu_material(LambertianData{t}));
+        } else if (i < 13) {
+            const colour c(
+                0.6f + 0.4f * rand_float(&seed),
+                0.6f + 0.4f * rand_float(&seed),
+                0.6f + 0.4f * rand_float(&seed)
+            );
+            palette[i] = add_mat(new gpu_material(MetalData{c, 0.3f * rand_float(&seed)}));
+        } else {
+            palette[i] = add_mat(new gpu_material(DielectricData{1.5f}));
+        }
+    }
+
+    const float PODIUM_CLEAR = 19.0f;
+    for (float a = -45.0f; a <= 45.0f; a += 2.5f) {
+        for (float b = -60.0f; b <= 20.0f; b += 2.5f) {
+            if (obj_idx >= MAX_OBJECTS) break;
+
+            const float x = a + 1.2f * rand_float(&seed);
+            const float z = b + 1.2f * rand_float(&seed);
+            const float r = 0.3f + 0.35f * rand_float(&seed);
+            const int pick = static_cast<int>(rand_float(&seed) * PALETTE_N) % PALETTE_N;
+
+            // Keep clear of the podium
+            if (fabsf(x) < PODIUM_CLEAR && fabsf(z) < PODIUM_CLEAR) continue;
+
+            // Keep clear of the giant spheres
+            bool blocked = false;
+            for (int i = 0; i < NUM_BIG; ++i) {
+                const float dx = x - big_x[i];
+                const float dz = z - big_z[i];
+                if (sqrtf(dx * dx + dz * dz) < big_r[i] + r + 0.5f) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (blocked) continue;
+
+            const float gy = ground_height(x, z);
+            add_obj(new sphere(point3(x, gy + r, z), r, palette[pick]));
+        }
+    }
+
+
+    // --------------------------------------------------------------------
+    // Bounding boxes for the host BVH builder
+    // --------------------------------------------------------------------
+    for (int i = 0; i < obj_idx; ++i) {
+        d_boxes[i] = d_raw_list[i]->bounding_box();
+    }
+
+    *d_obj_count = obj_idx;
+    *d_proto_count = proto_idx;
+    *light_count = light_idx;
+}
+
+
+// ----------------------------------------------------------------------------
+// SCENE 9: "ARENA AT DUSK" - GLADIATOR ARENA SHOWCASE
+//
+// A Colosseum-style arena at sunset:
+//   - sand arena floor ringed by a marble barrier wall (two gates at +/-X)
+//   - five tiers of stone seating packed with ~800 spectators
+//   - three-storey outer arcade wall (piers + bands + cornice) with banners
+//   - inner ring of 12 marble pillars, each topped with a burning torch
+//   - central brazier on an octagonal dais: crossed logs, glowing coals,
+//     layered flame (white-hot core -> orange -> red tips) and rising embers
+//   - fallen stone blocks scattered on the sand
+//   - low warm sun from +X (sampled area light) against a dusky violet sky
+//
+// Curved walls are built from straight segments placed around rings using
+// transform instancing (one prototype per ring, rotated per segment).
+// ----------------------------------------------------------------------------
+
+// Sign of the yaw that turns a prototype's local +X axis onto a ring tangent.
+// Matches the standard Y rotation used by transform (the snowman arms rely on
+// +yaw turning +Z towards +X). If the curved walls ever look saw-toothed,
+// flip this to -1.0f.
+constexpr float RING_YAW_SIGN = 1.0f;
+
+__device__ inline float ring_yaw_deg(float alpha_deg) {
+    return RING_YAW_SIGN * (90.0f - alpha_deg);
+}
+
+// True if a ring angle is inside one of the two gates (at 0 and 180 degrees)
+__device__ inline bool near_gate(float alpha_deg, float half_width_deg) {
+    float a = fmodf(alpha_deg, 180.0f);
+    if (a < 0.0f) a += 180.0f;
+    return a < half_width_deg || a > 180.0f - half_width_deg;
+}
+
+__device__ void create_arena_showcase(
+    hittable** d_raw_list,
+    gpu_material** d_materials,
+    texture** d_textures,
+    hittable** d_prototypes,
+    hittable** d_lights,
+    aabb* d_boxes,
+    int* d_obj_count,
+    int* d_proto_count,
+    int* light_count,
+    const ImageMetadata* d_scene_images
+) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) {
+        return;
+    }
+
+    unsigned int seed = 753u;
+
+    int mat_idx = 0;
+    int tex_idx = 0;
+    int proto_idx = 0;
+    int obj_idx = 0;
+    int light_idx = 0;
+
+    const float PI = 3.14159265358979f;
+
+    // Capacity-safe helpers
+    auto add_tex = [&](texture* t) -> texture* {
+        if (tex_idx < MAX_TEXTURES) { d_textures[tex_idx++] = t; }
+        return t;
+    };
+    auto add_mat = [&](gpu_material* m) -> gpu_material* {
+        if (mat_idx < MAX_MATERIALS) { d_materials[mat_idx++] = m; }
+        return m;
+    };
+    auto add_obj = [&](hittable* h) {
+        if (obj_idx < MAX_OBJECTS) { d_raw_list[obj_idx++] = h; }
+        else { delete h; }
+    };
+    auto add_proto = [&](hittable* h) -> hittable* {
+        d_prototypes[proto_idx++] = h;
+        return h;
+    };
+    auto lambert = [&](const colour& c) -> gpu_material* {
+        texture* t = add_tex(new solid_colour(c));
+        return add_mat(new gpu_material(LambertianData{t}));
+    };
+    auto glow = [&](const colour& c) -> gpu_material* {
+        return add_mat(new gpu_material(DiffuseLightData{c}));
+    };
+
+    // Place a prototype with an arbitrary rotation (degrees)
+    auto place = [&](hittable* proto, float x, float y, float z,
+                     float pitch_deg, float yaw_deg, float roll_deg) {
+        add_obj(new transform(
+            proto, vec3(x, y, z),
+            degrees_to_radians(pitch_deg),
+            degrees_to_radians(yaw_deg),
+            degrees_to_radians(roll_deg)));
+    };
+
+    // Place a prototype on a ring, local +X along the tangent, local +Z radial
+    auto place_on_ring = [&](hittable* proto, float radius, float y, float alpha_deg) {
+        const float a = degrees_to_radians(alpha_deg);
+        place(proto, radius * cosf(a), y, radius * sinf(a), 0.0f, ring_yaw_deg(alpha_deg), 0.0f);
+    };
+
+    // Segment length that closes a ring of n pieces at radius r, radial depth d
+    auto ring_seg_len = [&](float r, float d, int n) -> float {
+        return 2.0f * (r + 0.5f * d) * tanf(PI / static_cast<float>(n)) + 0.02f;
+    };
+
+
+    // --------------------------------------------------------------------
+    // Materials
+    // --------------------------------------------------------------------
+    gpu_material* sand       = lambert(colour(0.78f, 0.66f, 0.48f));
+    gpu_material* travertine = lambert(colour(0.80f, 0.74f, 0.62f));
+    gpu_material* trav_dark  = lambert(colour(0.62f, 0.55f, 0.46f));
+    gpu_material* marble     = lambert(colour(0.90f, 0.87f, 0.82f));
+    gpu_material* wood       = lambert(colour(0.30f, 0.18f, 0.09f));
+    gpu_material* banner_red = lambert(colour(0.60f, 0.07f, 0.06f));
+    gpu_material* banner_blu = lambert(colour(0.18f, 0.12f, 0.45f));
+
+    gpu_material* bronze      = add_mat(new gpu_material(MetalData{colour(0.55f, 0.36f, 0.20f), 0.30f}));
+    gpu_material* dark_bronze = add_mat(new gpu_material(MetalData{colour(0.30f, 0.20f, 0.12f), 0.45f}));
+
+    gpu_material* sun_mat    = glow(colour(22.0f, 13.0f, 6.0f));
+    gpu_material* fire_core  = glow(colour(16.0f, 12.0f, 6.0f));
+    gpu_material* coal       = glow(colour(2.5f, 0.5f, 0.1f));
+    gpu_material* torch_fire = glow(colour(9.0f, 4.0f, 0.8f));
+    gpu_material* ember      = glow(colour(8.0f, 3.0f, 0.5f));
+
+
+    // --------------------------------------------------------------------
+    // 1. Ground and low sunset sun
+    // --------------------------------------------------------------------
+    add_obj(new sphere(point3(0.0f, -1000.0f, 0.0f), 1000.0f, sand));
+
+    // Vertical panel far out on +X facing the arena (u x v = -X), spanning
+    // y = 10..40 so the light arrives at a low sunset angle.
+    quad* sun = new quad(
+        point3(80.0f, 10.0f, -30.0f),
+        vec3(0.0f, 0.0f, 30.0f),
+        vec3(0.0f, 30.0f, 0.0f),
+        sun_mat
+    );
+    add_obj(sun);
+    d_lights[light_idx++] = sun;
+
+
+    // --------------------------------------------------------------------
+    // 2. Arena barrier wall (gates at 0 and 180 degrees)
+    // Pieces extend below y = 0 so they stay buried in the curved ground.
+    // --------------------------------------------------------------------
+    const float BARRIER_R   = 18.0f;
+    const float BARRIER_D   = 0.8f;
+    const float BARRIER_TOP = 2.0f;
+    const int   BARRIER_N   = 48;
+
+    hittable* barrier_proto = add_proto(new cuboid(
+        point3(0.0f, 0.0f, 0.0f),
+        ring_seg_len(BARRIER_R, BARRIER_D, BARRIER_N),
+        BARRIER_TOP + 0.5f,
+        BARRIER_D,
+        marble));
+
+    for (int k = 0; k < BARRIER_N; ++k) {
+        const float alpha = (k + 0.5f) * 360.0f / BARRIER_N;
+        if (near_gate(alpha, 6.0f)) continue;
+        place_on_ring(barrier_proto, BARRIER_R, 0.5f * (BARRIER_TOP - 0.5f), alpha);
+    }
+
+
+    // --------------------------------------------------------------------
+    // 3. Tiered seating
+    // --------------------------------------------------------------------
+    const int   TIERS     = 5;
+    const int   TIER_N    = 48;
+    const float TIER_R0   = 19.5f;
+    const float TIER_STEP = 1.6f;
+    const float TIER_TOP0 = 2.6f;
+    const float TIER_RISE = 1.0f;
+
+    for (int i = 0; i < TIERS; ++i) {
+        const float r   = TIER_R0 + i * TIER_STEP;
+        const float top = TIER_TOP0 + i * TIER_RISE;
+
+        hittable* tier_proto = add_proto(new cuboid(
+            point3(0.0f, 0.0f, 0.0f),
+            ring_seg_len(r, TIER_STEP, TIER_N),
+            top + 1.0f,                     // from y = -1 up to the seat top
+            TIER_STEP,
+            (i % 2 == 0) ? travertine : trav_dark));
+
+        for (int k = 0; k < TIER_N; ++k) {
+            const float alpha = (k + 0.5f) * 360.0f / TIER_N;
+            if (near_gate(alpha, 7.0f)) continue;
+            place_on_ring(tier_proto, r, 0.5f * (top - 1.0f), alpha);
+        }
+    }
+
+
+    // --------------------------------------------------------------------
+    // 4. Outer arcade wall: piers, storey bands, top cornice, banners
+    // --------------------------------------------------------------------
+    const float OUTER_R  = 26.5f;
+    const float OUTER_D  = 1.8f;
+    const int   OUTER_N  = 36;
+    const float WALL_TOP = 12.0f;
+
+    hittable* pier_proto = add_proto(new cuboid(
+        point3(0.0f, 0.0f, 0.0f), 1.6f, WALL_TOP + 1.0f, OUTER_D, travertine));
+    hittable* band_proto = add_proto(new cuboid(
+        point3(0.0f, 0.0f, 0.0f),
+        ring_seg_len(OUTER_R, OUTER_D + 0.2f, OUTER_N), 0.6f, OUTER_D + 0.2f, trav_dark));
+    hittable* cornice_proto = add_proto(new cuboid(
+        point3(0.0f, 0.0f, 0.0f),
+        ring_seg_len(OUTER_R, OUTER_D + 0.6f, OUTER_N), 0.9f, OUTER_D + 0.6f, travertine));
+    hittable* banner_red_proto = add_proto(new cuboid(
+        point3(0.0f, 0.0f, 0.0f), 1.3f, 3.2f, 0.08f, banner_red));
+    hittable* banner_blu_proto = add_proto(new cuboid(
+        point3(0.0f, 0.0f, 0.0f), 1.3f, 3.2f, 0.08f, banner_blu));
+
+    const float step_deg = 360.0f / OUTER_N;
+    int banner_count = 0;
+    for (int k = 0; k < OUTER_N; ++k) {
+        const float alpha = k * step_deg;
+        const float mid   = alpha + 0.5f * step_deg;
+
+        place_on_ring(pier_proto,    OUTER_R, 0.5f * (WALL_TOP - 1.0f), alpha);
+        place_on_ring(band_proto,    OUTER_R, 4.0f,                      mid);
+        place_on_ring(band_proto,    OUTER_R, 8.0f,                      mid);
+        place_on_ring(cornice_proto, OUTER_R, WALL_TOP + 0.45f,          mid);
+
+        // Banners hang on the inner face of every third pier
+        if (k % 3 == 0) {
+            const float banner_r = OUTER_R - 0.5f * OUTER_D - 0.12f;
+            place_on_ring((banner_count++ % 2 == 0) ? banner_red_proto : banner_blu_proto,
+                          banner_r, 10.1f, alpha);
+        }
+    }
+
+
+    // --------------------------------------------------------------------
+    // 5. Inner ring of torch-lit pillars
+    // --------------------------------------------------------------------
+    const float PILLAR_R = 13.0f;
+    const int   PILLAR_N = 12;
+
+    hittable* plinth_proto  = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 1.3f, 0.7f, 1.3f, marble));
+    hittable* shaft_proto   = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 0.9f, 8.0f, 0.9f, marble));
+    hittable* capital_proto = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 1.4f, 0.4f, 1.4f, marble));
+    hittable* torch_proto   = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 0.8f, 0.3f, 0.8f, bronze));
+
+    for (int k = 0; k < PILLAR_N; ++k) {
+        // Offset by half a step so no pillar sits on the camera's sight line
+        const float alpha = (k + 0.5f) * 360.0f / PILLAR_N;
+        const float a = degrees_to_radians(alpha);
+
+        place_on_ring(plinth_proto,  PILLAR_R, 0.05f, alpha);   // y -0.30 .. 0.40
+        place_on_ring(shaft_proto,   PILLAR_R, 4.40f, alpha);   // y  0.40 .. 8.40
+        place_on_ring(capital_proto, PILLAR_R, 8.60f, alpha);   // y  8.40 .. 8.80
+        place_on_ring(torch_proto,   PILLAR_R, 8.95f, alpha);   // y  8.80 .. 9.10
+
+        add_obj(new sphere(
+            point3(PILLAR_R * cosf(a), 9.40f, PILLAR_R * sinf(a)), 0.32f, torch_fire));
+    }
+
+
+    // --------------------------------------------------------------------
+    // 6. Central brazier on an octagonal dais
+    // --------------------------------------------------------------------
+    hittable* dais_low_proto  = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 7.0f, 0.6f, 7.0f, trav_dark));
+    hittable* dais_high_proto = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 5.0f, 0.4f, 5.0f, marble));
+    hittable* stem_proto      = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 0.8f, 1.0f, 0.8f, dark_bronze));
+    hittable* bowl_proto      = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 3.0f, 0.6f, 3.0f, bronze));
+    hittable* log_proto       = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 0.28f, 0.28f, 2.4f, wood));
+
+    place(dais_low_proto,  0.0f, 0.10f, 0.0f, 0.0f,  0.0f, 0.0f);  // y -0.2 .. 0.4
+    place(dais_low_proto,  0.0f, 0.10f, 0.0f, 0.0f, 45.0f, 0.0f);
+    place(dais_high_proto, 0.0f, 0.60f, 0.0f, 0.0f,  0.0f, 0.0f);  // y  0.4 .. 0.8
+    place(dais_high_proto, 0.0f, 0.60f, 0.0f, 0.0f, 45.0f, 0.0f);
+    place(stem_proto,      0.0f, 1.30f, 0.0f, 0.0f,  0.0f, 0.0f);  // y  0.8 .. 1.8
+    place(bowl_proto,      0.0f, 2.10f, 0.0f, 0.0f,  0.0f, 0.0f);  // y  1.8 .. 2.4
+    place(bowl_proto,      0.0f, 2.10f, 0.0f, 0.0f, 45.0f, 0.0f);
+
+    const float BOWL_TOP = 2.4f;
+
+    // Crossed logs, alternately tilted
+    for (int k = 0; k < 6; ++k) {
+        const float tilt = (k % 2 == 0) ? 14.0f : -14.0f;
+        place(log_proto, 0.0f, BOWL_TOP + 0.2f, 0.0f, tilt, 30.0f * k, 0.0f);
+    }
+
+    // Glowing coals in the bowl
+    for (int k = 0; k < 18; ++k) {
+        const float ang = rand_float(&seed) * 2.0f * PI;
+        const float rad = 1.2f * sqrtf(rand_float(&seed));
+        const float cr  = 0.10f + 0.06f * rand_float(&seed);
+        add_obj(new sphere(
+            point3(rad * cosf(ang), BOWL_TOP + 0.05f, rad * sinf(ang)), cr, coal));
+    }
+
+    // Flame: white-hot core, then layers fading from orange to red as they rise
+    add_obj(new sphere(point3(0.0f, BOWL_TOP + 0.6f, 0.0f), 0.6f, fire_core));
+
+    const int FLAME_LAYERS = 9;
+    const colour flame_base(14.0f, 6.5f, 1.4f);
+    const colour flame_tip(6.0f, 1.3f, 0.2f);
+
+    for (int layer = 0; layer < FLAME_LAYERS; ++layer) {
+        const float t = static_cast<float>(layer) / static_cast<float>(FLAME_LAYERS - 1);
+        const colour c = flame_base * (1.0f - t) + flame_tip * t;
+        gpu_material* layer_mat = glow(c);
+
+        const float y      = BOWL_TOP + 0.4f + 3.6f * t;
+        const float base_r = 0.15f + 0.95f * (1.0f - t);
+        const float sway   = 0.25f * sinf(3.0f * t);
+        const int   blobs  = (layer < 4) ? 3 : (layer < 7 ? 2 : 1);
+
+        for (int b = 0; b < blobs; ++b) {
+            const float ang = rand_float(&seed) * 2.0f * PI;
+            const float off = 0.35f * (1.0f - t) * rand_float(&seed);
+            const float r   = base_r * (0.8f + 0.3f * rand_float(&seed));
+            add_obj(new sphere(
+                point3(sway + off * cosf(ang), y + 0.2f * rand_float(&seed), off * sinf(ang)),
+                r, layer_mat));
+        }
+    }
+
+    // Embers drifting upwards in a widening cone
+    for (int k = 0; k < 60; ++k) {
+        const float h      = 3.5f + 9.0f * rand_float(&seed);
+        const float spread = 0.4f + 0.35f * (h - 3.5f);
+        const float x      = (rand_float(&seed) - 0.5f) * 2.0f * spread;
+        const float z      = (rand_float(&seed) - 0.5f) * 2.0f * spread;
+        const float r      = 0.03f + 0.04f * rand_float(&seed);
+        add_obj(new sphere(point3(x, h, z), r, ember));
+    }
+
+
+    // --------------------------------------------------------------------
+    // 7. Fallen stone blocks on the sand
+    // --------------------------------------------------------------------
+    hittable* block_proto = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 1.2f, 0.9f, 0.9f, travertine));
+    hittable* drum_proto  = add_proto(new cuboid(point3(0.0f, 0.0f, 0.0f), 0.9f, 0.9f, 1.8f, marble));
+
+    const float debris_angle[6]  = {  20.0f, 140.0f, 200.0f, 250.0f, 310.0f, 345.0f };
+    const float debris_radius[6] = {   9.0f,  10.5f,   7.5f,  15.5f,   9.5f,  15.0f };
+
+    for (int k = 0; k < 6; ++k) {
+        const float a = degrees_to_radians(debris_angle[k]);
+        const float x = debris_radius[k] * cosf(a);
+        const float z = debris_radius[k] * sinf(a);
+        const float gy = ground_height(x, z);
+        place((k % 2 == 0) ? block_proto : drum_proto,
+              x, gy + 0.45f, z, 0.0f, 360.0f * rand_float(&seed), 0.0f);
+    }
+
+
+    // --------------------------------------------------------------------
+    // 8. Spectators on the tiers
+    // --------------------------------------------------------------------
+    const int CROWD_PALETTE = 12;
+    gpu_material* crowd_mats[CROWD_PALETTE];
+    for (int i = 0; i < CROWD_PALETTE; ++i) {
+        const colour c = colour(0.15f, 0.13f, 0.12f) + hue_to_rgb(rand_float(&seed)) * 0.6f;
+        crowd_mats[i] = lambert(c);
+    }
+
+    // Camera position (keep in sync with setup_scene_arena)
+    const float cam_x = 0.0f;
+    const float cam_z = 23.5f;
+
+    for (int i = 0; i < 900; ++i) {
+        if (obj_idx >= MAX_OBJECTS) break;
+
+        const int   tier  = static_cast<int>(rand_float(&seed) * TIERS) % TIERS;
+        const float alpha = 360.0f * rand_float(&seed);
+        const float radial_jitter = (rand_float(&seed) - 0.5f) * 1.0f;
+        const float rr    = 0.22f + 0.07f * rand_float(&seed);
+        const int   pick  = static_cast<int>(rand_float(&seed) * CROWD_PALETTE) % CROWD_PALETTE;
+
+        if (near_gate(alpha, 8.0f)) continue;
+
+        const float a   = degrees_to_radians(alpha);
+        const float r   = TIER_R0 + tier * TIER_STEP + radial_jitter;
+        const float top = TIER_TOP0 + tier * TIER_RISE;
+        const float x   = r * cosf(a);
+        const float z   = r * sinf(a);
+
+        // Leave a clear patch around the camera so nobody blocks the lens
+        const float dx = x - cam_x;
+        const float dz = z - cam_z;
+        if (dx * dx + dz * dz < 20.0f) continue;
+
+        add_obj(new sphere(point3(x, top + rr, z), rr, crowd_mats[pick]));
+    }
+
+
+    // --------------------------------------------------------------------
+    // Bounding boxes for the host BVH builder
+    // --------------------------------------------------------------------
+    for (int i = 0; i < obj_idx; ++i) {
+        d_boxes[i] = d_raw_list[i]->bounding_box();
+    }
+
+    *d_obj_count = obj_idx;
+    *d_proto_count = proto_idx;
+    *light_count = light_idx;
+}
 
 
 __global__ void create_primitives_kernel(
@@ -1124,15 +1901,32 @@ __global__ void create_primitives_kernel(
                 d_boxes, d_obj_count, d_proto_count, d_light_count, d_scene_images
             );
             break;
+
         case 6:
             create_spheres_benchmark_kernel(
                 d_raw_list, d_materials, d_textures, d_prototypes, d_lights,
-                d_boxes, d_obj_count, d_proto_count, d_light_count, d_scene_images                
+                d_boxes, d_obj_count, d_proto_count, d_light_count, d_scene_images
             );
+            break;
+
         case 7:
             create_cornell_glass_kernel(
                 d_raw_list, d_materials, d_textures, d_prototypes, d_lights,
-                d_boxes, d_obj_count, d_proto_count, d_light_count, d_scene_images                
+                d_boxes, d_obj_count, d_proto_count, d_light_count, d_scene_images
+            );
+            break;
+
+        case 8:
+            create_temple_showcase(
+                d_raw_list, d_materials, d_textures, d_prototypes, d_lights,
+                d_boxes, d_obj_count, d_proto_count, d_light_count, d_scene_images
+            );
+            break;
+
+        case 9:
+            create_arena_showcase(
+                d_raw_list, d_materials, d_textures, d_prototypes, d_lights,
+                d_boxes, d_obj_count, d_proto_count, d_light_count, d_scene_images
             );
             break;
     }
@@ -1224,7 +2018,7 @@ __global__ void render_subpass_kernel(
     flat_bvh* d_world,
     int pass_offset,
     int samples_to_render,
-    const gpu_primitive* lights,  
+    const gpu_primitive* lights,
     int num_lights
 ) {
     const int i = threadIdx.x + blockIdx.x * blockDim.x;
@@ -1447,6 +2241,40 @@ void setup_scene_cornell_glass(SceneConfig& cfg) {
     cfg.primitive_kernel_id = 7;
 }
 
+// Showcase: "Temple of Glass" - large golden-hour courtyard for the README
+void setup_scene_temple_showcase(SceneConfig& cfg) {
+    cfg.id = 8;
+    cfg.name = "temple_of_glass_showcase";
+    cfg.aspect_ratio = 16.0f / 9.0f;
+    cfg.image_width = 1920;
+    cfg.samples_per_pixel = 1024;
+    cfg.max_depth = 50;
+    cfg.background = colour(0.42f, 0.55f, 0.80f); // cool dusk sky vs warm sun
+    cfg.look_from = point3(10.0f, 6.5f, 34.0f);
+    cfg.look_at = point3(0.0f, 4.5f, -2.0f);
+    cfg.vup = vec3(0.0f, 1.0f, 0.0f);
+    cfg.vfov = 40.0f;
+    cfg.primitive_kernel_id = 8;
+}
+
+// Showcase: "Arena at Dusk" - gladiator arena with pillars and a central fire
+void setup_scene_arena(SceneConfig& cfg) {
+    cfg.id = 9;
+    cfg.name = "gladiator_arena_showcase";
+    cfg.aspect_ratio = 16.0f / 9.0f;
+    cfg.image_width = 1920;
+    cfg.samples_per_pixel = 1024;
+    cfg.max_depth = 50;
+    cfg.background = colour(0.20f, 0.18f, 0.30f); // dusky violet sky
+    // Seated high in the stands, looking across the fire to the far side.
+    // If you move the camera, update cam_x / cam_z in create_arena_showcase.
+    cfg.look_from = point3(0.0f, 10.5f, 23.5f);
+    cfg.look_at = point3(0.0f, 3.2f, 0.0f);
+    cfg.vup = vec3(0.0f, 1.0f, 0.0f);
+    cfg.vfov = 52.0f;
+    cfg.primitive_kernel_id = 9;
+}
+
 // ----------------------------------------------------------------------------
 // SHARED RENDER PIPELINE
 // ----------------------------------------------------------------------------
@@ -1627,9 +2455,6 @@ void render_scene(SceneConfig& scene_cfg) {
         std::cerr << "ERROR: Failed to construct GPU BVH world.\n";
         std::exit(EXIT_FAILURE);
     }
-    create_bvh_world_kernel<<<1, 1>>>(d_flatnodes, d_raw_list, d_ordering, d_ordered_prims, d_world_ptr, num_objects);
-    checkCudaErrors(cudaGetLastError());
-    checkCudaErrors(cudaDeviceSynchronize());
 
     if (num_lights > 0) {
         create_gpu_lights_kernel<<<1, 1>>>(d_lights, d_gpu_lights, num_lights);
@@ -1707,6 +2532,7 @@ void render_scene(SceneConfig& scene_cfg) {
               << "Scene:                      " << scene_cfg.name << "\n"
               << "Resolution:                 " << cam.image_width << " x " << cam.image_height << "\n"
               << "Primitives:                 " << num_objects << "\n"
+              << "Lights (sampled):           " << num_lights << "\n"
               << "Pixels:                     " << num_pixels << "\n"
               << "Samples per pixel:          " << cam.samples_per_pixel << "\n"
               << "Samples per pass:           " << SAMPLES_PER_PASS << "\n"
@@ -1757,7 +2583,7 @@ void render_scene(SceneConfig& scene_cfg) {
     }
     if (d_gpu_lights != nullptr) {
         checkCudaErrors(cudaFree(d_gpu_lights));
-    }   
+    }
     if (d_ordered_prims != nullptr) {
         checkCudaErrors(cudaFree(d_ordered_prims));
     }
@@ -1823,8 +2649,8 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    if (scene_id < 1 || scene_id > 7) {
-        std::cerr << "Error: scene_id must be between 1 and 5 inclusive.\n";
+    if (scene_id < 1 || scene_id > NUM_SCENES) {
+        std::cerr << "Error: scene_id must be between 1 and " << NUM_SCENES << " inclusive.\n";
         return EXIT_FAILURE;
     }
     SceneConfig cfg;
@@ -1849,12 +2675,23 @@ int main(int argc, char* argv[]) {
         case 5:
             setup_scene_table_earth(cfg);
             break;
+
         case 6:
             setup_scene_spheres_benchmark(cfg);
             break;
+
         case 7:
             setup_scene_cornell_glass(cfg);
             break;
+
+        case 8:
+            setup_scene_temple_showcase(cfg);
+            break;
+
+        case 9:
+            setup_scene_arena(cfg);
+            break;
+
         default:
             std::cerr
                 << "Unknown scene_id: "
