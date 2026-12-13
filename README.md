@@ -3,9 +3,9 @@
 A GPU-accelerated ray tracer implemented in C++ and CUDA. The renderer supports recursive reflection, refraction (dielectrics), diffuse shading, custom primitive intersections and uses a Bounding Volume Hierarchy (BVH) accelerate ray-primitive intersection queries.
 
 <p align="center">
-  <img src="sample_images/cornell_box.png" alt="Cornell Box" width="700"/>
+  <img src="sample_images/arena.png" alt="Arena" width="700"/>
 </p>
-Cornell Box, scene id 4
+Arena, scene id 9
 
 <p align="center">
   <img src="sample_images/table_earth.png" alt="Table Earth" width="700"/>
